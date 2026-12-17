@@ -144,7 +144,8 @@ private final class ReviewSession {
                     let extent = rotated.extent
                     let scale = min(1.0,1280.0/max(extent.width,extent.height))
                     let image = rotated.transformed(by:CGAffineTransform(translationX:-extent.minX,y:-extent.minY)).transformed(by:CGAffineTransform(scaleX:scale,y:scale))
-                    let data = self.ci.jpegRepresentation(of:image,colorSpace:CGColorSpaceCreateDeviceRGB(),options:[.lossyCompressionQuality:0.85])
+                    let data = self.ci.createCGImage(image, from: image.extent)
+                        .flatMap { UIImage(cgImage: $0).jpegData(compressionQuality: 0.85) }
                     DispatchQueue.main.async {
                         guard !self.disposed, self.generation == gen else { fail(result,"capture_cancelled"); return }
                         guard let data = data, !data.isEmpty, data.count <= 4*1024*1024 else { fail(result,"capture_encoding_failed"); return }
