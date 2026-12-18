@@ -23,13 +23,24 @@ private final class PlayerSurface: UIView {
 }
 private final class SurfaceView: NSObject, FlutterPlatformView {
     let surface = PlayerSurface()
-    init(_ player: AVPlayer?) {
+    private var readyObservation: NSKeyValueObservation?
+    private var didReportReady = false
+    init(_ player: AVPlayer?, openedAt: CFTimeInterval?) {
         super.init()
         surface.backgroundColor = .black
         surface.isUserInteractionEnabled = false
         surface.playerLayer.videoGravity = .resizeAspect
         surface.playerLayer.player = player
+        // Logs only elapsed time, not URLs or account data.
+        if let openedAt = openedAt {
+            readyObservation = surface.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+                guard let self = self, layer.isReadyForDisplay, !self.didReportReady else { return }
+                self.didReportReady = true
+                NSLog("[KLS_REVIEW_PLAYER] ios_surface_ready_ms=\(Int((CACurrentMediaTime() - openedAt) * 1000))")
+            }
+        }
     }
+    deinit { readyObservation?.invalidate() }
     func view() -> UIView { surface }
 }
 private final class SurfaceFactory: NSObject, FlutterPlatformViewFactory {
@@ -38,7 +49,8 @@ private final class SurfaceFactory: NSObject, FlutterPlatformViewFactory {
     func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol { FlutterStandardMessageCodec.sharedInstance() }
     func create(withFrame frame: CGRect, viewIdentifier viewId: Int64, arguments args: Any?) -> FlutterPlatformView {
         let id = (args as? [String: Any])?["id"] as? Int
-        let result = SurfaceView(id.flatMap { plugin?.sessions[$0]?.player })
+        let session = id.flatMap { plugin?.sessions[$0] }
+        let result = SurfaceView(session?.player, openedAt: session?.openedAt)
         result.surface.frame = frame
         return result
     }
@@ -47,6 +59,8 @@ private final class ReviewSession {
     let player: AVPlayer
     let item: AVPlayerItem
     let output: AVPlayerItemVideoOutput
+    let openedAt = CACurrentMediaTime()
+    private var didReportReady = false
     private let imageQueue = DispatchQueue(label: "ru.kls.reviewplayer.jpeg", qos: .userInitiated)
     private let ci = CIContext(options: [.cacheIntermediates: false])
     private var speed: Float = 1
@@ -69,18 +83,39 @@ private final class ReviewSession {
         asset.loadValuesAsynchronously(forKeys: ["tracks"]) { [weak self] in
             DispatchQueue.main.async {
                 guard let self = self, !self.disposed else { return }
-                if asset.statusOfValue(forKey: "tracks", error: nil) == .loaded,
-                   let track = asset.tracks(withMediaType: .video).first {
-                    self.preferredTransform = track.preferredTransform
-                    self.fps = track.nominalFrameRate
+                guard asset.statusOfValue(forKey: "tracks", error: nil) == .loaded,
+                      let track = asset.tracks(withMediaType: .video).first else {
+                    NSLog("[KLS_REVIEW_PLAYER] ios_track_metadata_unavailable")
+                    return
                 }
-                self.metadataReady = true
+                // Do not synchronously load track properties on the UI thread.
+                // A failed orientation read must not silently become identity.
+                track.loadValuesAsynchronously(forKeys: ["preferredTransform", "nominalFrameRate"]) { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let self = self, !self.disposed else { return }
+                        guard track.statusOfValue(forKey: "preferredTransform", error: nil) == .loaded else {
+                            NSLog("[KLS_REVIEW_PLAYER] ios_orientation_unavailable")
+                            return
+                        }
+                        self.preferredTransform = track.preferredTransform
+                        if track.statusOfValue(forKey: "nominalFrameRate", error: nil) == .loaded {
+                            self.fps = track.nominalFrameRate
+                        }
+                        self.metadataReady = true
+                        NSLog("[KLS_REVIEW_PLAYER] ios_track_ready_ms=\(Int((CACurrentMediaTime() - self.openedAt) * 1000))")
+                    }
+                }
             }
         }
     }
     func status() -> [String: Any] {
         let size = item.presentationSize
-        return ["ready": item.status == .readyToPlay && size.width > 0 && size.height > 0 && ms(item.duration) > 0,
+        let ready = item.status == .readyToPlay && size.width > 0 && size.height > 0 && ms(item.duration) > 0
+        if ready && !didReportReady {
+            didReportReady = true
+            NSLog("[KLS_REVIEW_PLAYER] ios_item_ready_ms=\(Int((CACurrentMediaTime() - openedAt) * 1000))")
+        }
+        return ["ready": ready,
                 "position": ms(player.currentTime()), "duration": ms(item.duration),
                 "width": Double(size.width), "height": Double(size.height), "fps": Double(fps),
                 "playing": player.rate > 0, "buffering": player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
@@ -140,8 +175,22 @@ private final class ReviewSession {
                 let stamp = ms(display.isValid ? display : at)
                 let transform = self.preferredTransform
                 self.imageQueue.async {
-                    let rotated = CIImage(cvPixelBuffer:buffer).transformed(by:transform)
+                    // The track transform is expressed in video coordinates
+                    // (Y down); CIImage coordinates are Y up. Conjugate the
+                    // linear part by a vertical reflection, then normalize
+                    // the image bounds. This handles both rotations and
+                    // mirroring without rotating every frame by 180 degrees.
+                    let ciTransform = CGAffineTransform(
+                        a: transform.a, b: -transform.b,
+                        c: -transform.c, d: transform.d,
+                        tx: 0, ty: 0)
+                    let rotated = CIImage(cvPixelBuffer: buffer).transformed(by: ciTransform)
                     let extent = rotated.extent
+                    guard extent.width.isFinite, extent.height.isFinite,
+                          extent.width > 0, extent.height > 0 else {
+                        DispatchQueue.main.async { fail(result, "capture_encoding_failed") }
+                        return
+                    }
                     let scale = min(1.0,1280.0/max(extent.width,extent.height))
                     let image = rotated.transformed(by:CGAffineTransform(translationX:-extent.minX,y:-extent.minY)).transformed(by:CGAffineTransform(scaleX:scale,y:scale))
                     let data = self.ci.createCGImage(image, from: image.extent)
@@ -152,7 +201,9 @@ private final class ReviewSession {
                         result(["bytes":FlutterStandardTypedData(bytes:data),"position":stamp])
                     }
                 }
-            } else if CACurrentMediaTime() >= deadline { fail(result,"frame_not_ready") }
+            } else if CACurrentMediaTime() >= deadline {
+                fail(result, self.metadataReady ? "frame_not_ready" : "frame_orientation_not_ready")
+            }
             else { DispatchQueue.main.asyncAfter(deadline:.now()+0.04,execute:read) }
         }
         read()
